@@ -11,8 +11,15 @@ class GoogleSyncManager {
     
     this.gasUrl = localStorage.getItem(this.storageKeyUrl) || this.defaultGasUrl;
     
+    // 啟動時自動清理舊版殘留在 localStorage 的龐大 pdfBase64，避免超出 5MB 容量上限
+    this.cleanupLegacyStorage();
+
     if (!localStorage.getItem(this.storageKeyUrl)) {
-      localStorage.setItem(this.storageKeyUrl, this.defaultGasUrl);
+      try {
+        localStorage.setItem(this.storageKeyUrl, this.defaultGasUrl);
+      } catch (e) {
+        console.warn('無法寫入預設 GAS URL 至 localStorage:', e);
+      }
     }
 
     this.initOnlineListener();
@@ -24,7 +31,11 @@ class GoogleSyncManager {
 
   setGasUrl(url) {
     this.gasUrl = url.trim();
-    localStorage.setItem(this.storageKeyUrl, this.gasUrl);
+    try {
+      localStorage.setItem(this.storageKeyUrl, this.gasUrl);
+    } catch (e) {
+      console.warn('無法寫入 GAS URL 至 localStorage:', e);
+    }
   }
 
   initOnlineListener() {
@@ -65,21 +76,94 @@ class GoogleSyncManager {
     }
   }
 
+  sanitizeRecordForStorage(record) {
+    if (!record || typeof record !== 'object') return record;
+    const { pdfBase64, ...rest } = record;
+    return rest;
+  }
+
+  cleanupLegacyStorage() {
+    try {
+      const raw = localStorage.getItem(this.storageKeyLocalRecords);
+      if (!raw) return;
+      const records = JSON.parse(raw);
+      if (!Array.isArray(records)) return;
+      const hasLegacyPdf = records.some(r => r && Object.prototype.hasOwnProperty.call(r, 'pdfBase64'));
+      if (hasLegacyPdf) {
+        this.persistLocalRecords(records);
+      }
+    } catch (e) {
+      console.warn('清理舊版 localStorage PDF 快取時發生錯誤:', e);
+    }
+  }
+
+  persistLocalRecords(records) {
+    const sanitized = (Array.isArray(records) ? records : []).map(r => this.sanitizeRecordForStorage(r));
+    try {
+      localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(sanitized));
+      return true;
+    } catch (err) {
+      console.warn('localStorage 容量不足，啟動自動瘦身清理機制:', err);
+    }
+
+    // 階段 1：從最舊的「已同步雲端」紀錄開始移除簽名圖檔（保留文字與雲端連結）
+    const slimmed = sanitized.map(r => ({
+      ...r,
+      data: r && r.data ? { ...r.data } : r.data
+    }));
+    for (let i = slimmed.length - 1; i >= 1; i--) {
+      const rec = slimmed[i];
+      if (rec && rec.status === 'synced' && rec.data) {
+        rec.data.patientSignature = '';
+        rec.data.emtSignature = '';
+        rec.data.supervisorSignature = '';
+        try {
+          localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(slimmed));
+          return true;
+        } catch (e) {}
+      }
+    }
+
+    // 階段 2：若仍不足，從最舊的「已同步雲端」紀錄開始裁剪筆數
+    for (let i = slimmed.length - 1; i >= 1; i--) {
+      if (slimmed[i] && slimmed[i].status === 'synced') {
+        slimmed.splice(i, 1);
+        try {
+          localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(slimmed));
+          return true;
+        } catch (e) {}
+      }
+    }
+
+    // 階段 3：最後防線，只保留最新一筆（避免阻斷線上儲存流程）
+    while (slimmed.length > 1) {
+      slimmed.pop();
+      try {
+        localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(slimmed));
+        return true;
+      } catch (e) {}
+    }
+
+    console.warn('localStorage 空間已滿且無法寫入本地紀錄，將繼續執行雲端上傳');
+    return false;
+  }
+
   saveOrUpdateLocalRecord(recordData) {
     const records = this.getLocalRecords();
-    const existingIndex = records.findIndex(r => r.id === recordData.id);
+    const recordToSave = this.sanitizeRecordForStorage(recordData);
+    const existingIndex = records.findIndex(r => r.id === recordToSave.id);
     if (existingIndex >= 0) {
-      records[existingIndex] = recordData;
+      records[existingIndex] = recordToSave;
     } else {
-      records.unshift(recordData);
+      records.unshift(recordToSave);
     }
-    localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(records));
-    return recordData;
+    this.persistLocalRecords(records);
+    return recordToSave;
   }
 
   deleteLocalRecord(recordId) {
     const records = this.getLocalRecords().filter(r => r.id !== recordId);
-    localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(records));
+    this.persistLocalRecords(records);
     return records;
   }
 
@@ -268,7 +352,7 @@ class GoogleSyncManager {
       target.status = status;
       target.syncError = errorMsg;
       if (driveUrl) target.driveUrl = driveUrl;
-      localStorage.setItem(this.storageKeyLocalRecords, JSON.stringify(records));
+      this.persistLocalRecords(records);
     }
   }
 
@@ -280,7 +364,16 @@ class GoogleSyncManager {
 
     for (const record of pendingRecords) {
       try {
-        const res = await this.uploadToGas(record);
+        // 本地不保存龐大的 pdfBase64，離線補傳時即時重新產生 PDF
+        let pdfBase64 = record.pdfBase64 || '';
+        if (!pdfBase64 && window.NalbuphinePdfGenerator && record.data) {
+          try {
+            pdfBase64 = await window.NalbuphinePdfGenerator.getPdfBase64(record.data);
+          } catch (pdfErr) {
+            console.warn('補傳前重新產生 PDF 失敗:', record.id, pdfErr);
+          }
+        }
+        const res = await this.uploadToGas({ ...record, pdfBase64 });
         if (res && res.result === 'success') {
           this.updateLocalRecordStatus(record.id, 'synced', '', res.driveUrl);
         }
